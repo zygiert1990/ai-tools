@@ -7,6 +7,7 @@ Reusable skills for AI-assisted development.
 | Skill | What it does | Setup |
 |---|---|---|
 | [jni-to-ffm-migration](skills/jni-to-ffm-migration/SKILL.md) | Port Java native bindings from JNI to FFM while retaining JNI, end to end with three user approval gates (plan, benchmarks, PR description). | [SETUP.md](skills/jni-to-ffm-migration/SETUP.md) |
+| [perfo-boost](skills/perfo-boost/SKILL.md) | Build-tool-agnostic JVM JMH optimization workflow (macOS & Linux) with baseline traceability, GC measurements, CPU & allocation flamegraphs, comparisons, verification, and code review. | [SETUP.md](skills/perfo-boost/SETUP.md) |
 
 ## Layout
 
