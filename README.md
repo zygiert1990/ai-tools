@@ -25,7 +25,7 @@ Copy the skill's whole directory into the agent's skills directory, e.g. `~/.cod
 
 ## Orca flows
 
-[Orca](https://github.com/VirtusLab/orca) scripts under `flows/` turn each skill into a resumable, stage-enforced workflow. They pull `org.virtuslab::orca:0.2.3` via `scala-cli` using the host JDK (no local Orca checkout required):
+[Orca](https://github.com/VirtusLab/orca) scripts under `flows/` turn each skill into a resumable, stage-enforced workflow. They pull `org.virtuslab::orca:0.2.3` via `scala-cli` using the host JDK (no local Orca checkout required). See [flows/SETUP.md](flows/SETUP.md) for the step-by-step host setup guide.
 
 | Flow | What it orchestrates |
 |---|---|
