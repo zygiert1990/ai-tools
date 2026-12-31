@@ -39,7 +39,7 @@ scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/perfo-boost.sc 
 scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/jni-to-ffm-migration.sc -- --skip-branch "<goal>"
 ```
 
-Pass `--skip-branch` to `jni-to-ffm-migration.sc` when running on the feature branch / fork PR prepared by `SETUP.md` (otherwise Orca creates a new branch and pushes won't trigger PR-only CI workflows).
+Pass `--skip-branch` to `jni-to-ffm-migration.sc` when running on the feature branch / fork PR prepared by `SETUP.md` (otherwise Orca creates a new branch and pushes won't trigger PR-only CI workflows). Note that Orca records `.orca/runs/*.progress.json` bookkeeping commits on the branch during execution (cleaned up in a final commit on exit); squash or rebase them out before opening an upstream PR if clean commit history is expected.
 
 Both flows use Orca's role agents (`planningAgent`, `codingAgent`, `reviewAgent`, `reviewAgent.cheap`) rather than hardcoded models.
 

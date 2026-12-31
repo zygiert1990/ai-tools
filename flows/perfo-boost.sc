@@ -216,6 +216,11 @@ flow(OrcaArgs(args)):
 
   // Stage 0: Deterministic baseline (no LLM tokens spent running JMH).
   val baselineNoiseNote = stage("Baseline measurement"):
+    val resultsRoot = os.Path(cfg.resultsDir, workDir)
+    // Clean any partial baseline artifacts from an interrupted attempt before re-running.
+    os.remove.all(resultsRoot / "baseline")
+    os.remove.all(resultsRoot / "baseline-2")
+    os.remove.all(resultsRoot / "comparisons" / "baseline-vs-baseline-2")
     display(s"Running baseline with groups: ${cfg.groups.mkString(", ")}")
     runBenchmarks(cfg, "baseline", workDir)
     if cfg.doubleBaseline then
@@ -295,36 +300,44 @@ flow(OrcaArgs(args)):
         // Allocates a fresh run directory per review round so fixes can be remeasured.
         var measureRound = 0
         var latestRunName = ""
+        var lastMeasuredDiff = ""
 
-        val perfoCheck = new ReviewCheck:
-          def name = "perfo-boost-measure"
-          def evaluate()(using ctx: FlowContext, ev: InStage, h: Host): ReviewResult =
-            val testFailure = cfg.testCmd.flatMap { testCmd =>
-              val testRes = os.proc("bash", "-c", testCmd).call(
-                cwd = ctx.workDir,
-                check = false,
-                mergeErrIntoOut = true
-              )
-              if testRes.exitCode != 0 then
-                Some(ReviewFinding(
-                  Title("Focused tests failed"),
-                  s"Command `$testCmd` exited with ${testRes.exitCode}:\n${testRes.out.text().takeRight(3000)}",
-                  location = None,
-                  suggestion = Some("Fix the failing tests before benchmarking."),
-                  reopens = None
-                ))
-              else None
-            }
+        def workingTreeFingerprint(dir: os.Path): String =
+          val diff = os.proc("git", "diff", "HEAD", "--", ".", ":(exclude).orca").call(cwd = dir).out.text()
+          val status = os.proc("git", "status", "--porcelain", "--", ".", ":(exclude).orca").call(cwd = dir).out.text()
+          s"${diff.hashCode}:${status.hashCode}:${diff.length}:${status.length}"
 
-            testFailure match
-              case Some(finding) => ReviewResult(List(finding))
-              case None =>
-                val resultsRoot = os.Path(cfg.resultsDir, ctx.workDir)
+        def runTestsAndMeasure(dir: os.Path): ReviewResult =
+          val testFailure = cfg.testCmd.flatMap { testCmd =>
+            val testRes = os.proc("bash", "-c", testCmd).call(
+              cwd = dir,
+              check = false,
+              mergeErrIntoOut = true
+            )
+            if testRes.exitCode != 0 then
+              Some(ReviewFinding(
+                Title("Focused tests failed"),
+                s"Command `$testCmd` exited with ${testRes.exitCode}:\n${testRes.out.text().takeRight(3000)}",
+                location = None,
+                suggestion = Some("Fix the failing tests before benchmarking."),
+                reopens = None
+              ))
+            else None
+          }
+
+          testFailure match
+            case Some(finding) => ReviewResult(List(finding))
+            case None =>
+              val fp = workingTreeFingerprint(dir)
+              if latestRunName.nonEmpty && fp == lastMeasuredDiff then
+                ReviewResult.empty
+              else
+                val resultsRoot = os.Path(cfg.resultsDir, dir)
                 measureRound += 1
                 while os.exists(resultsRoot / s"$baseRunName-r$measureRound") do
                   measureRound += 1
                 val roundRunName = s"$baseRunName-r$measureRound"
-                runBenchmarksChecked(cfg, roundRunName, ctx.workDir) match
+                runBenchmarksChecked(cfg, roundRunName, dir) match
                   case Left(err) =>
                     ReviewResult(List(ReviewFinding(
                       Title("Benchmark run failed"),
@@ -334,7 +347,7 @@ flow(OrcaArgs(args)):
                       reopens = None
                     )))
                   case Right(()) =>
-                    compareRunsChecked(cfg, currentAccepted, roundRunName, s"$currentAccepted-vs-$roundRunName", ctx.workDir) match
+                    compareRunsChecked(cfg, currentAccepted, roundRunName, s"$currentAccepted-vs-$roundRunName", dir) match
                       case Left(err) =>
                         ReviewResult(List(ReviewFinding(
                           Title("Benchmark comparison failed"),
@@ -345,12 +358,40 @@ flow(OrcaArgs(args)):
                         )))
                       case Right(_) =>
                         latestRunName = roundRunName
+                        lastMeasuredDiff = fp
                         ReviewResult.empty
+
+        // Measure once before entering the review loop so reviewers receive actual benchmark evidence.
+        val initialCheck = runTestsAndMeasure(workDir)
+        val initialEvidence =
+          if latestRunName.nonEmpty then
+            val initialCmpDir = os.Path(cfg.resultsDir, workDir) / "comparisons" / s"$currentAccepted-vs-$latestRunName"
+            s"""Initial benchmark evidence (`$currentAccepted` vs `$latestRunName`, results in `${cfg.resultsDir}`):
+               |${readIfExists(initialCmpDir / "measurements.md")}""".stripMargin
+          else
+            s"Initial verification/benchmark check did not complete yet (${initialCheck.findings.map(_.title.value).mkString(", ")})."
+
+        val rejectedHistory =
+          if rejectedNotes.isEmpty then "(none)"
+          else rejectedNotes.map(n => s"- $n").mkString("\n")
+
+        val reviewTaskDescription =
+          s"""$seed
+             |
+             |Previously rejected approaches:
+             |$rejectedHistory
+             |
+             |$initialEvidence""".stripMargin
+
+        val perfoCheck = new ReviewCheck:
+          def name = "perfo-boost-measure"
+          def evaluate()(using ctx: FlowContext, ev: InStage, h: Host): ReviewResult =
+            runTestsAndMeasure(ctx.workDir)
 
         val reviewOutcome = reviewAndFixLoop(
           coderSession = session,
           reviewers = allReviewers(reviewAgent),
-          task = Task(Title(proposal.title), seed),
+          task = Task(Title(proposal.title), reviewTaskDescription),
           checks = List(perfoCheck),
           maxFixTurns = 2
         )

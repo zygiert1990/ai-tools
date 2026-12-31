@@ -106,7 +106,10 @@ def runUpstreamCheck(workDir: os.Path, remote: String, defaultBranch: String): U
       if lines.isEmpty then "no (up to date)"
       else
         val mt = os.proc("git", "merge-tree", "--write-tree", "HEAD", ref).call(cwd = workDir, check = false, mergeErrIntoOut = true)
-        if mt.exitCode == 0 then "no (clean merge-tree)" else "yes (merge-tree reported conflicts)"
+        mt.exitCode match
+          case 0 => "no (clean merge-tree)"
+          case 1 => "yes (merge-tree reported conflicts)"
+          case n => s"unknown (git merge-tree exited $n: ${mt.out.text().trim.take(200)})"
     UpstreamCheckReport(
       behindCount = lines.size,
       commitsSummary = if lines.isEmpty then "Up to date." else lines.mkString("\n"),
@@ -387,7 +390,8 @@ flow(OrcaArgs(args)):
   while benchVerdictOpt.isEmpty do
     val r = benchRound
     val headSha = gitHeadSha(workDir)
-    val verdict = stage(s"6b. Run full benchmarks (round $r)"):
+    val shortSha = headSha.take(8)
+    val verdict = stage(s"6b. Run full benchmarks (round $r @ $shortSha)"):
       codingAgent.resultAs[BenchmarkVerdict].autonomous.run(
         s"""$sharedSeed
            |
@@ -403,11 +407,20 @@ flow(OrcaArgs(args)):
     if verdict.passed && verdict.regressions.isEmpty then
       benchVerdictOpt = Some(verdict)
     else if r > maxFixRounds then
-      fail(
-        s"Benchmark gate failed after $maxFixRounds optimization round(s) (round $r @ $headSha):\n" +
-          s"Regressions: ${verdict.regressions.mkString("; ")}\n" +
-          s"Summary:\n${verdict.casesSummary}"
-      )
+      // Put the cap decision inside a stage so the user can either stop (make a manual fix commit,
+      // which changes HEAD and forces a fresh measurement on resume) or explicitly approve an override.
+      val overrideDecision = stage(s"6b-override. Benchmark regression decision (@ $shortSha)"):
+        humanGate(
+          "Benchmark gate cap reached — override or stop",
+          s"""Benchmark gate still failing after $maxFixRounds optimization round(s) (round $r @ $headSha).
+             |Regressions: ${verdict.regressions.mkString("; ")}
+             |Summary:
+             |${verdict.casesSummary}
+             |
+             |Approve ONLY to proceed despite these regressions (e.g. accepted trade-off);
+             |otherwise decline, commit a manual fix, and re-run to re-measure the new HEAD.""".stripMargin
+        )
+      benchVerdictOpt = Some(verdict.copy(casesSummary = s"${verdict.casesSummary}\n\n[User override at $shortSha: ${overrideDecision.notes}]"))
     else
       val fixReview = stage(s"6b-fix. Optimize FFM regression (round $r)"):
         val session = codingAgent.session(s"bench-opt-$r", seed = sharedSeed)
@@ -499,5 +512,8 @@ flow(OrcaArgs(args)):
     humanGate(
       "Gate 3 — Final PR review",
       s"""$prDraft
+         |Note: Orca 0.2.3 records `.orca/runs/*.progress.json` bookkeeping commits on the active branch
+         |(and removes the progress log in a final commit on exit). Before opening the upstream PR,
+         |squash or interactive-rebase out the `.orca/` bookkeeping commits if upstream expects clean history.
          |Review `$prDraftFile` and open the upstream PR manually when ready.""".stripMargin
     )
