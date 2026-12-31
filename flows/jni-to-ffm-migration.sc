@@ -23,9 +23,9 @@
   *   - `FFM_PR_DRAFT_FILE`: local untracked PR draft file (default: `FFM_PR_DRAFT.md`)
   *   - `FFM_SKIP_CI_CHECK`: set to `1` only when testing offline without GitHub Actions CI
   *
-  * Example:
+  * Example (pass `--skip-branch` when running on a feature branch / fork PR prepared by `SETUP.md`):
   * ```bash
-  * scala-cli run --workspace "$(mktemp -d)" flows/jni-to-ffm-migration.sc -- \
+  * scala-cli run --workspace "$(mktemp -d)" flows/jni-to-ffm-migration.sc -- --skip-branch \
   *   "Port native bindings to JDK 22+ FFM while retaining JNI for older JDKs"
   * ```
   */
@@ -377,26 +377,63 @@ flow(OrcaArgs(args)):
          |Confirm benchmark matrix, host, and whether to proceed with the full run (or rebase first).""".stripMargin
     )
 
-  val benchVerdict = stage("6b. Run full benchmarks & optimize until FFM >= JNI"):
-    val verdict = codingAgent.resultAs[BenchmarkVerdict].autonomous.run(
-      s"""$sharedSeed
-         |
-         |Gate 2 approved (notes: ${gate2.notes}).
-         |Run the full benchmark matrix (`main`, `jni`, `ffm`) and generate comparison reports.
-         |If FFM regresses beyond tolerance in any planned case, profile, fix, re-run tests & benchmarks
-         |(up to 2 optimization rounds).
-         |
-         |Return a structured `BenchmarkVerdict`:
-         |- `passed = true` ONLY if every planned case completed cleanly and FFM >= JNI within tolerance.
-         |- If any case failed, regressed after 2 rounds, or was inconclusive, set `passed = false` and list each regression in `regressions`.""".stripMargin
-    )
-    if !verdict.passed || verdict.regressions.nonEmpty then
+  // Alternate benchmark-measurement stages and reviewed optimization-commit stages (up to 2 fix rounds)
+  // so every benchmark round measures a real committed HEAD in the worktree-based benchmark runner.
+  var benchRound = 1
+  val maxFixRounds = 2
+  var benchVerdictOpt: Option[BenchmarkVerdict] = None
+  var benchFixReviews: List[ReviewOutcome] = Nil
+
+  while benchVerdictOpt.isEmpty do
+    val r = benchRound
+    val headSha = gitHeadSha(workDir)
+    val verdict = stage(s"6b. Run full benchmarks (round $r)"):
+      codingAgent.resultAs[BenchmarkVerdict].autonomous.run(
+        s"""$sharedSeed
+           |
+           |Gate 2 approved (notes: ${gate2.notes}).
+           |Measure the currently committed HEAD ($headSha) with the full benchmark matrix (`main`, `jni`, `ffm`)
+           |and generate comparison reports. Do NOT edit repository source code in this stage.
+           |
+           |Return a structured `BenchmarkVerdict`:
+           |- `passed = true` ONLY if every planned case completed cleanly and FFM >= JNI within tolerance.
+           |- Otherwise set `passed = false`, list each regression in `regressions`, and set `roundsUsed = $r`.""".stripMargin
+      )
+
+    if verdict.passed && verdict.regressions.isEmpty then
+      benchVerdictOpt = Some(verdict)
+    else if r > maxFixRounds then
       fail(
-        s"Benchmark gate failed (rounds=${verdict.roundsUsed}):\n" +
+        s"Benchmark gate failed after $maxFixRounds optimization round(s) (round $r @ $headSha):\n" +
           s"Regressions: ${verdict.regressions.mkString("; ")}\n" +
           s"Summary:\n${verdict.casesSummary}"
       )
-    verdict
+    else
+      val fixReview = stage(s"6b-fix. Optimize FFM regression (round $r)"):
+        val session = codingAgent.session(s"bench-opt-$r", seed = sharedSeed)
+        session.run(
+          s"""Full benchmark round $r (@ $headSha) found FFM regression(s):
+             |${verdict.regressions.mkString("\n- ", "\n- ", "")}
+             |
+             |Summary:
+             |${verdict.casesSummary}
+             |
+             |Profile the regressing case(s), implement a clean fix, and run all JNI and FFM tests.
+             |Do NOT re-run the full benchmark matrix here — the next stage will measure the committed fix.""".stripMargin
+        )
+        requireCleanReview(
+          s"6b-fix. Optimize FFM regression (round $r)",
+          reviewAndFixLoop(
+            coderSession = session,
+            reviewers = allReviewers(reviewAgent),
+            task = Task(Title(s"Optimize FFM benchmark regression (round $r)"), verdict.regressions.mkString("; ")),
+            maxFixTurns = 3
+          )
+        )
+      benchFixReviews = benchFixReviews :+ fixReview
+      benchRound += 1
+
+  val benchVerdict = benchVerdictOpt.get
 
   // 7. Final whole-run review + re-verify benchmarks if review modified code + push & CI + local PR draft + Gate 3
   val finalReview = stage("7. Final whole-run review"):
@@ -410,7 +447,7 @@ flow(OrcaArgs(args)):
         task = Task(Title(s"Whole JNI-to-FFM port for ${discovery.libraryName}"), plan.brief),
         diff = ReviewDiff.WholeRun,
         maxFixTurns = 5,
-        priorReviews = testsReview :: ciReview :: taskReviews
+        priorReviews = testsReview :: ciReview :: (taskReviews ++ benchFixReviews)
       )
     )
     // Check non-.orca code changes inside the stage so the boolean is cached and replay-safe on resume.

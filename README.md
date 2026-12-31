@@ -36,8 +36,10 @@ Run from the target repository root:
 
 ```bash
 scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/perfo-boost.sc -- "<goal>"
-scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/jni-to-ffm-migration.sc -- "<goal>"
+scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/jni-to-ffm-migration.sc -- --skip-branch "<goal>"
 ```
+
+Pass `--skip-branch` to `jni-to-ffm-migration.sc` when running on the feature branch / fork PR prepared by `SETUP.md` (otherwise Orca creates a new branch and pushes won't trigger PR-only CI workflows).
 
 Both flows use Orca's role agents (`planningAgent`, `codingAgent`, `reviewAgent`, `reviewAgent.cheap`) rather than hardcoded models.
 

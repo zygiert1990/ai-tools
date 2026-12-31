@@ -127,11 +127,9 @@ def ensureExcludedDir(workDir: os.Path, dir: os.Path): Unit =
       workDir
     )
     val existing = if os.exists(excludeFile) then os.read.lines(excludeFile).map(_.trim) else Seq.empty
-    val topEntry = rel.split("/").headOption.map(_ + "/").getOrElse(rel)
-    val toAdd = List(rel, topEntry).distinct.filterNot(existing.contains)
-    if toAdd.nonEmpty then
+    if !existing.contains(rel) then
       os.makeDir.all(excludeFile / os.up)
-      os.write.append(excludeFile, "\n" + toAdd.mkString("\n") + "\n")
+      os.write.append(excludeFile, s"\n$rel\n")
 
 def runBenchmarks(cfg: PerfoConfig, runName: String, workDir: os.Path): Unit =
   val script = s"${cfg.scriptsDir}/run-all.sh"
@@ -200,9 +198,21 @@ def askApproval(promptText: String)(using FlowContext, Host): Boolean =
 
 flow(OrcaArgs(args)):
   val workDir = summon[FlowContext].workDir
-  val cfg = loadConfig(workDir)
-  // Exclude benchmark results directory from git before any stage runs so JFRs/flamegraphs are never committed or sent to reviewers.
-  ensureExcludedDir(workDir, os.Path(cfg.resultsDir, workDir))
+  val baseCfg = loadConfig(workDir)
+  // Exclude configured results root before any stage runs so JFRs/flamegraphs are never committed or sent to reviewers.
+  ensureExcludedDir(workDir, os.Path(baseCfg.resultsDir, workDir))
+
+  // Allocate a run-scoped results directory inside a cached stage so resumes reuse it
+  // while independent fresh runs never collide on `baseline`.
+  val runResultsDir = stage("Initialize results namespace"):
+    val shortSha = os.proc("git", "rev-parse", "--short", "HEAD").call(cwd = workDir).out.text().trim
+    val ts = java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"))
+    val dir = os.Path(baseCfg.resultsDir, workDir) / s"run-$ts-$shortSha"
+    os.makeDir.all(dir)
+    ensureExcludedDir(workDir, dir)
+    dir.toString
+
+  val cfg = baseCfg.copy(resultsDir = runResultsDir)
 
   // Stage 0: Deterministic baseline (no LLM tokens spent running JMH).
   val baselineNoiseNote = stage("Baseline measurement"):
@@ -420,13 +430,23 @@ flow(OrcaArgs(args)):
             (verdict.accept, verdict.reason)
 
         if !accepted then
-          // Revert tracked working tree changes while preserving `.perfo-boost/` results,
-          // then record the rejection cleanly so the next step tries a new proposal.
-          os.proc("git", "checkout", "--", ".").call(cwd = workDir, check = false)
-          val relResults =
-            try os.Path(cfg.resultsDir, workDir).relativeTo(workDir).toString
-            catch case _: IllegalArgumentException => ".perfo-boost"
-          os.proc("git", "clean", "-fd", "-e", ".perfo-boost", "-e", relResults).call(cwd = workDir, check = false)
+          // Restore BOTH index and working tree to HEAD while preserving `.orca/` and benchmark results,
+          // then verify restoration before recording the rejection so Orca never commits rejected edits.
+          val resetRes = os.proc("git", "reset", "--hard", "HEAD").call(cwd = workDir, check = false, mergeErrIntoOut = true)
+          if resetRes.exitCode != 0 then
+            fail(s"Failed to reset rejected step $currentStep to HEAD:\n${resetRes.out.text().trim}")
+          val resultsPath = os.Path(cfg.resultsDir, workDir)
+          val cleanExcludes = List("-e", ".orca") ++ (
+            if resultsPath.startsWith(workDir) then List("-e", resultsPath.relativeTo(workDir).toString)
+            else Nil
+          )
+          val cleanRes = os.proc(List("git", "clean", "-fd") ++ cleanExcludes).call(cwd = workDir, check = false, mergeErrIntoOut = true)
+          if cleanRes.exitCode != 0 then
+            fail(s"Failed to clean untracked files after rejecting step $currentStep:\n${cleanRes.out.text().trim}")
+          val remaining = os.proc("git", "status", "--porcelain", "--", ".", ":(exclude).orca")
+            .call(cwd = workDir).out.text().trim
+          if remaining.nonEmpty then
+            fail(s"Working tree was not clean after rejecting step $currentStep; refusing to continue:\n$remaining")
           display(s"Rejected step $currentStep (`$latestRunName`): $rejectReason. Working tree restored to `$currentAccepted`.")
           StepOutcome(currentStep, latestRunName, accepted = false, summary = rejectReason)
         else
