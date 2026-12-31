@@ -22,3 +22,22 @@ Each skill is a self-contained directory under `skills/`:
 
 Copy the skill's whole directory into the agent's skills directory, e.g. `~/.codex/skills/`,
 `~/.claude/skills/`, or `~/.copilot/skills/`, then follow its `SETUP.md` if it has one.
+
+## Orca flows
+
+[Orca](https://github.com/VirtusLab/orca) scripts under `flows/` turn each skill into a resumable, stage-enforced workflow. They pull `org.virtuslab::orca:0.2.3` via `scala-cli` using the host JDK (no local Orca checkout required):
+
+| Flow | What it orchestrates |
+|---|---|
+| [perfo-boost.sc](flows/perfo-boost.sc) | Baseline → iterative optimization steps (profile analysis → implement → deterministic `run-all.sh` + `compare_runs.py` → independent review → accept/revert) → summary. |
+| [jni-to-ffm-migration.sc](flows/jni-to-ffm-migration.sc) | Discovery → plan (Gate 1) → JNI tests first → CI first → incremental porting (one stage/commit + review per task) → benchmarks (Gate 2) → final review + local PR draft (Gate 3). |
+
+Run from the target repository root:
+
+```bash
+scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/perfo-boost.sc -- "<goal>"
+scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/jni-to-ffm-migration.sc -- "<goal>"
+```
+
+Both flows use Orca's role agents (`planningAgent`, `codingAgent`, `reviewAgent`, `reviewAgent.cheap`) rather than hardcoded models; configure which CLI/model backs each role via Orca's config or flags.
+
