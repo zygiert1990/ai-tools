@@ -39,5 +39,19 @@ scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/perfo-boost.sc 
 scala-cli run --workspace "$(mktemp -d)" /path/to/ai-tools/flows/jni-to-ffm-migration.sc -- "<goal>"
 ```
 
-Both flows use Orca's role agents (`planningAgent`, `codingAgent`, `reviewAgent`, `reviewAgent.cheap`) rather than hardcoded models; configure which CLI/model backs each role via Orca's config or flags.
+Both flows use Orca's role agents (`planningAgent`, `codingAgent`, `reviewAgent`, `reviewAgent.cheap`) rather than hardcoded models.
+
+### Choosing agents and models
+
+Configure which CLI and model backs each role in `~/.config/orca/settings.properties` (global, personal) or `.orca/settings.properties` (per-repo override, takes precedence over global). Each key uses `harness[:model][@effort]`, so you can mix providers (e.g. Anthropic via `claude` and OpenAI via `codex`):
+
+```properties
+planningAgent = claude:opus@high
+codingAgent   = claude:sonnet@high
+reviewAgent   = codex@high
+```
+
+- Supported harnesses: `claude`, `codex`, `opencode`, `pi`, `gemini`, `grok`, `antigravity`.
+- Omit `:model` (e.g. `codex@high` or `claude`) to use that CLI's own default model.
+- Each CLI uses its own local login/subscription; Orca passes model IDs verbatim to the CLI and prints the resolved `agents:` line at startup.
 
