@@ -20,5 +20,5 @@ Each skill is a self-contained directory under `skills/`:
 
 ## Installing a skill
 
-Copy the skill's whole directory into the agent's skills directory, e.g. `~/.codex/skills/` or
-`~/.claude/skills/`, then follow its `SETUP.md` if it has one.
+Copy the skill's whole directory into the agent's skills directory, e.g. `~/.codex/skills/`,
+`~/.claude/skills/`, or `~/.copilot/skills/`, then follow its `SETUP.md` if it has one.

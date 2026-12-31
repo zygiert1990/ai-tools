@@ -2,8 +2,10 @@
 
 Model it on [brotli-benchmarks](https://github.com/zygiert1990/brotli-benchmarks) (the more complete
 pattern: automatic builds, run directories, comparison script) and
-[zstd-benchmarks](https://github.com/zygiert1990/zstd-benchmarks). Read both before writing anything;
-adapt to the library's API instead of copying the matrix. The host will differ from theirs.
+[zstd-benchmarks](https://github.com/zygiert1990/zstd-benchmarks). Read both before writing anything
+(if network/GitHub access is restricted, follow the layout and protocol below directly and ask the user
+for local copies if needed); adapt to the library's API instead of copying the matrix. The host will
+differ from theirs.
 
 ## Layout
 

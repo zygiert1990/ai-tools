@@ -43,7 +43,7 @@
     - **Automatic mode:** accept and **create a commit for this step** before moving to step 11 only when all of the following hold:
       1. Unit/integration tests and benchmark verification (`PERFO_VERIFY=1`, if supported) pass.
       2. Code review has no unresolved blocking findings.
-      3. Target benchmark(s) meet `PERFO_THRESHOLD_PCT` (or deliver a major `gc.alloc.rate.norm` reduction confirmed by a multi-threaded check) and exceed observed baseline-vs-`baseline-2` noise.
+      3. Target benchmark(s) meet `PERFO_THRESHOLD_PCT` (or deliver a `≥ 20%` `gc.alloc.rate.norm` reduction confirmed by a multi-threaded check, unless the user specified another threshold) and exceed observed baseline-vs-`baseline-2` noise.
       4. No other benchmark group regresses beyond observed noise, and `gc.alloc.rate.norm` does not regress.
       Otherwise reject the step and restore the working tree to the last accepted commit (reverting only this step's modified and newly created files — never wiping unrelated user edits).
 11. **Mandatory re-evaluation after every step:**
