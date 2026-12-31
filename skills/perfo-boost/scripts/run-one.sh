@@ -232,9 +232,16 @@ mv "$tmp_patch" "$run_dir/repository.patch"
 jmh_args=("$benchmark_pattern" -foe true)
 case "$mode" in
   verify)
+    verify_tokens_file="$(mktemp)"
+    if ! python3 -c 'import shlex, sys; sys.stdout.write("\0".join(shlex.split(sys.argv[1])) + "\0")' "$verify_args_effective" >"$verify_tokens_file"; then
+      rm -f "$verify_tokens_file"
+      echo "ERROR: failed to parse PERFO_VERIFY_ARGS: $verify_args_effective" >&2
+      exit 1
+    fi
     while IFS= read -r -d '' tok; do
-      jmh_args+=("$tok")
-    done < <(python3 -c 'import shlex, sys; sys.stdout.write("\0".join(shlex.split(sys.argv[1])) + "\0")' "$verify_args_effective")
+      [[ -n "$tok" ]] && jmh_args+=("$tok")
+    done <"$verify_tokens_file"
+    rm -f "$verify_tokens_file"
     ;;
   measure)
     jmh_args+=(-prof gc -rf json -rff "$run_dir/jmh-result.json")

@@ -20,7 +20,8 @@
   *   - `FFM_UPSTREAM_REMOTE`: upstream git remote name (default: `upstream`)
   *   - `FFM_UPSTREAM_BRANCH`: upstream default branch (default: `main`)
   *   - `FFM_PLAN_FILE`: local untracked plan file (default: `FFM_MIGRATION_PLAN.md`)
-  *   - `FFM_PR_DRAFT_FILE`: local PR description draft file (default: `FFM_PR_DRAFT.md`)
+  *   - `FFM_PR_DRAFT_FILE`: local untracked PR draft file (default: `FFM_PR_DRAFT.md`)
+  *   - `FFM_SKIP_CI_CHECK`: set to `1` only when testing offline without GitHub Actions CI
   *
   * Example:
   * ```bash
@@ -50,6 +51,14 @@ case class UpstreamCheckReport(
     behindCount: Int,
     commitsSummary: String,
     wouldConflict: String
+) derives JsonData
+
+case class BenchmarkVerdict(
+    passed: Boolean,
+    casesSummary: String,
+    regressions: List[String],
+    roundsUsed: Int,
+    codeModified: Boolean
 ) derives JsonData
 
 def loadSkillContext(workDir: os.Path): String =
@@ -97,6 +106,71 @@ def runUpstreamCheck(workDir: os.Path, remote: String, defaultBranch: String): U
       commitsSummary = if lines.isEmpty then "Up to date." else lines.mkString("\n"),
       wouldConflict = conflict
     )
+
+def gitHeadSha(workDir: os.Path): String =
+  os.proc("git", "rev-parse", "HEAD").call(cwd = workDir).out.text().trim
+
+def ensureExcludedLocalFile(workDir: os.Path, relPath: String)(using FlowContext): os.Path =
+  val target = os.Path(relPath, workDir)
+  val tracked = os.proc("git", "ls-files", "--error-unmatch", relPath).call(cwd = workDir, check = false)
+  if tracked.exitCode == 0 then
+    fail(s"Configured local file `$relPath` is already tracked by git; refusing to overwrite or commit it.")
+  val excludeFile = os.Path(
+    os.proc("git", "rev-parse", "--git-path", "info/exclude").call(cwd = workDir).out.text().trim,
+    workDir
+  )
+  val existing = if os.exists(excludeFile) then os.read.lines(excludeFile) else Seq.empty
+  if !existing.exists(_.trim == relPath) then
+    os.makeDir.all(excludeFile / os.up)
+    os.write.append(excludeFile, s"\n$relPath\n")
+  target
+
+def requireCleanReview(label: String, outcome: ReviewOutcome)(using FlowContext): ReviewOutcome =
+  outcome.skipped.foreach { reason =>
+    fail(s"$label was skipped (${reason.describe}); refusing to commit or push unreviewed changes.")
+  }
+  if outcome.openFindings.nonEmpty then
+    val titles = outcome.openFindings.map(f => s"- ${f.titleLine}: ${f.reasonLine}").mkString("\n")
+    fail(s"$label left ${outcome.openFindings.size} unresolved finding(s); refusing to commit or push:\n$titles")
+  outcome
+
+def pushAndVerifyCi(workDir: os.Path, label: String)(using FlowContext, Host, WorkspaceWrite): Unit =
+  git.push().orThrow
+  if sys.env.get("FFM_SKIP_CI_CHECK").contains("1") then
+    display(s"[$label] FFM_SKIP_CI_CHECK=1 — skipping GitHub Actions CI verification.")
+  else
+    val sha = gitHeadSha(workDir)
+    display(s"[$label] Waiting for GitHub Actions CI runs on commit $sha...")
+    // Poll briefly for workflows triggered by the push to register on GitHub.
+    var runIds: List[String] = Nil
+    var attempt = 0
+    while runIds.isEmpty && attempt < 12 do
+      val listRes = os.proc(
+        "gh", "run", "list",
+        "--commit", sha,
+        "--json", "databaseId",
+        "--jq", ".[].databaseId"
+      ).call(cwd = workDir, check = false, mergeErrIntoOut = true)
+      if listRes.exitCode != 0 then
+        fail(s"[$label] Failed to query GitHub Actions CI via `gh run list --commit $sha`:\n${listRes.out.text().trim}")
+      runIds = listRes.out.lines().map(_.trim).filter(_.nonEmpty).toList
+      if runIds.isEmpty then
+        attempt += 1
+        Thread.sleep(5000L)
+
+    if runIds.isEmpty then
+      fail(s"[$label] No GitHub Actions CI runs registered for commit $sha within 60s. Verify workflows are enabled on the fork (or set FFM_SKIP_CI_CHECK=1 for offline testing).")
+
+    for id <- runIds do
+      display(s"[$label] Watching CI run $id for $sha...")
+      val watchRes = os.proc("gh", "run", "watch", id, "--exit-status").call(
+        cwd = workDir,
+        check = false,
+        stdout = os.Inherit,
+        stderr = os.Inherit
+      )
+      if watchRes.exitCode != 0 then
+        fail(s"[$label] GitHub Actions CI run $id failed for commit $sha. Inspect with `gh run view $id --log-failed`.")
 
 def humanGate(gateName: String, summary: String)(using FlowContext, Host): GateDecision =
   display(s"\n==================== $gateName ====================\n$summary\n===================================================")
@@ -161,6 +235,7 @@ flow(OrcaArgs(args)):
       "Gate 1 — Plan approval",
       s"""Library: ${discovery.libraryName} (baseline: ${discovery.latestMavenCentralRelease})
          |Layout recommendation: ${discovery.recommendedJavaLayout}
+         |Configured reviewer role: `${reviewAgent.name}` (to change it, reject Gate 1, update `reviewAgent` in `.orca/settings.properties` or `~/.config/orca/settings.properties`, and re-run)
          |Risks/questions: ${discovery.risksAndOpenQuestions}
          |
          |Planned porting tasks:
@@ -183,21 +258,25 @@ flow(OrcaArgs(args)):
 
   // 3. Tests first (must pass on JNI before any FFM code)
   val testsReview = stage("3. Tests first on JNI"):
+    ensureExcludedLocalFile(workDir, planFile)
     val session = codingAgent.session("tests-first", seed = sharedSeed)
     session.run(
       s"""Follow step 3 (Tests first):
          |- Add happy-path and error-path tests for every native method, including glue logic
          |  (check order, odd return values, dictionaries, streams, lifecycle).
          |- Verify every test passes on JNI before any FFM porting begins.
-         |- Ensure `$planFile` is listed in `.git/info/exclude` (never committed).""".stripMargin
+         |- Ensure `$planFile` remains excluded via `.git/info/exclude` (never committed).""".stripMargin
     )
-    reviewThenFix(
-      coderSession = session,
-      reviewers = allReviewers(reviewAgent),
-      task = Task(Title("Tests first on JNI"), "Comprehensive JNI baseline tests before FFM port")
+    requireCleanReview(
+      "3. Tests first on JNI",
+      reviewThenFix(
+        coderSession = session,
+        reviewers = allReviewers(reviewAgent),
+        task = Task(Title("Tests first on JNI"), "Comprehensive JNI baseline tests before FFM port")
+      )
     )
 
-  // 4. CI first + push
+  // 4. CI first + push + verify CI
   val ciReview = stage("4. CI first (multi-release + native exports)"):
     val session = codingAgent.session("ci-setup", seed = sharedSeed)
     session.run(
@@ -206,16 +285,19 @@ flow(OrcaArgs(args)):
         |- Test the exact packaged JAR across the platform/JDK matrix (JDK 22+ FFM, JDK 22+ JNI forced, older JDK JNI, module path if modular).
         |- Validate JAR structure (`jar --validate`, `javap --multi-release 8` vs `22`) and native exports on every platform.""".stripMargin
     )
-    reviewThenFix(
-      coderSession = session,
-      reviewers = allReviewers(reviewAgent),
-      task = Task(Title("CI first"), "Packaged JAR + native export CI matrix")
+    requireCleanReview(
+      "4. CI first",
+      reviewThenFix(
+        coderSession = session,
+        reviewers = allReviewers(reviewAgent),
+        task = Task(Title("CI first"), "Packaged JAR + native export CI matrix")
+      )
     )
 
-  stage("4b. Push CI setup to fork"):
-    git.push().orThrow
+  stage("4b. Push CI setup & verify CI"):
+    pushAndVerifyCi(workDir, "4b. CI setup")
 
-  // 5. Port incrementally: one stage/commit per task, independent review each, push per step
+  // 5. Port incrementally: one stage/commit per task, independent review each, push & verify CI per step
   val taskReviews =
     for task <- plan.tasks yield
       val review = stage(s"5. Port: ${task.title.value}"):
@@ -228,15 +310,18 @@ flow(OrcaArgs(args)):
              |malloc/free over Arena.ofShared, native symbol isolation, exact JNI behaviour parity).
              |Run all tests on both JNI and FFM before finishing.""".stripMargin
         )
-        reviewAndFixLoop(
-          coderSession = session,
-          reviewers = allReviewers(reviewAgent),
-          task = task,
-          maxFixTurns = 3
+        requireCleanReview(
+          s"5. Port: ${task.title.value}",
+          reviewAndFixLoop(
+            coderSession = session,
+            reviewers = allReviewers(reviewAgent),
+            task = task,
+            maxFixTurns = 3
+          )
         )
 
-      stage(s"5b. Push: ${task.title.value}"):
-        git.push().orThrow
+      stage(s"5b. Push & verify CI: ${task.title.value}"):
+        pushAndVerifyCi(workDir, s"5b. ${task.title.value}")
 
       review
 
@@ -262,31 +347,65 @@ flow(OrcaArgs(args)):
          |Confirm benchmark matrix, host, and whether to proceed with the full run (or rebase first).""".stripMargin
     )
 
-  stage("6b. Run full benchmarks & optimize until FFM >= JNI"):
-    val session = codingAgent.session("benchmarks-run", seed = sharedSeed)
-    session.run(
-      s"""Gate 2 approved (notes: ${gate2.notes}).
+  val benchVerdict = stage("6b. Run full benchmarks & optimize until FFM >= JNI"):
+    val verdict = codingAgent.resultAs[BenchmarkVerdict].autonomous.run(
+      s"""$sharedSeed
+         |
+         |Gate 2 approved (notes: ${gate2.notes}).
          |Run the full benchmark matrix (`main`, `jni`, `ffm`) and generate comparison reports.
          |If FFM regresses beyond tolerance in any planned case, profile, fix, re-run tests & benchmarks
-         |(up to 2 optimization rounds; if still failing, stop and report clearly).""".stripMargin
+         |(up to 2 optimization rounds).
+         |
+         |Return a structured `BenchmarkVerdict`:
+         |- `passed = true` ONLY if every planned case completed cleanly and FFM >= JNI within tolerance.
+         |- If any case failed, regressed after 2 rounds, or was inconclusive, set `passed = false` and list each regression in `regressions`.""".stripMargin
     )
+    if !verdict.passed || verdict.regressions.nonEmpty then
+      fail(
+        s"Benchmark gate failed (rounds=${verdict.roundsUsed}):\n" +
+          s"Regressions: ${verdict.regressions.mkString("; ")}\n" +
+          s"Summary:\n${verdict.casesSummary}"
+      )
+    verdict
 
-  // 7. Final whole-run review + upstream check + local PR draft + Gate 3
+  // 7. Final whole-run review + re-verify benchmarks if review modified code + push & CI + local PR draft + Gate 3
+  val shaBeforeFinalReview = gitHeadSha(workDir)
   val finalReview = stage("7. Final whole-run review"):
     val finalFixer = codingAgent.session("final-fixer", seed = sharedSeed)
-    reviewAndFixLoop(
-      coderSession = finalFixer,
-      reviewers = allReviewers(reviewAgent),
-      task = Task(Title(s"Whole JNI-to-FFM port for ${discovery.libraryName}"), plan.brief),
-      diff = ReviewDiff.WholeRun,
-      maxFixTurns = 5,
-      priorReviews = testsReview :: ciReview :: taskReviews
+    requireCleanReview(
+      "7. Final whole-run review",
+      reviewAndFixLoop(
+        coderSession = finalFixer,
+        reviewers = allReviewers(reviewAgent),
+        task = Task(Title(s"Whole JNI-to-FFM port for ${discovery.libraryName}"), plan.brief),
+        diff = ReviewDiff.WholeRun,
+        maxFixTurns = 5,
+        priorReviews = testsReview :: ciReview :: taskReviews
+      )
     )
 
-  stage("7b. Push final branch to fork"):
-    git.push().orThrow
+  if gitHeadSha(workDir) != shaBeforeFinalReview then
+    stage("7a. Re-verify benchmarks after final-review fixes"):
+      val recheck = codingAgent.resultAs[BenchmarkVerdict].autonomous.run(
+        s"""$sharedSeed
+           |
+           |Stage 7 (final whole-run review) modified code after the benchmark gate passed.
+           |Re-run tests and affected benchmarks (`main`, `jni`, `ffm`) to confirm no regression was introduced.
+           |Set `passed = true` ONLY if every case passes with FFM >= JNI within tolerance.""".stripMargin
+      )
+      if !recheck.passed || recheck.regressions.nonEmpty then
+        fail(
+          s"Post-review benchmark re-verification failed:\n" +
+            s"Regressions: ${recheck.regressions.mkString("; ")}\n" +
+            s"Summary:\n${recheck.casesSummary}"
+        )
 
+  stage("7b. Push final branch & verify CI"):
+    pushAndVerifyCi(workDir, "7b. Final branch")
+
+  // Ensure the local PR draft is excluded before writing so Orca's stage commit never tracks or pushes it.
   val prDraft = stage("7c. Generate local PR description draft"):
+    val draftPath = ensureExcludedLocalFile(workDir, prDraftFile)
     val upstream = runUpstreamCheck(workDir, upstreamRemote, upstreamBranch)
     val draft = codingAgent.run(
       s"""Write a concise PR description draft following the `PR description` section of the skill.
@@ -294,19 +413,18 @@ flow(OrcaArgs(args)):
          |native export changes against ${discovery.latestMavenCentralRelease}, benchmark summary
          |from the current run only, follow-ups and gotchas.
          |
-         |Open review findings: ${finalReview.openFindings.size}
+         |Benchmark verdict: passed=${benchVerdict.passed} (${benchVerdict.casesSummary})
          |Upstream check: ${upstream.behindCount} commit(s) behind, conflict=${upstream.wouldConflict}
          |${upstream.commitsSummary}
          |
          |Do NOT open any PR on GitHub — only return the Markdown PR description text.""".stripMargin
     )
-    os.write.over(workDir / prDraftFile, draft)
-    s"Wrote local PR draft to `$prDraftFile`.\nUpstream check: ${upstream.behindCount} commit(s) behind (conflict=${upstream.wouldConflict})."
+    os.write.over(draftPath, draft)
+    s"Wrote local-only (excluded) PR draft to `$prDraftFile`.\nUpstream check: ${upstream.behindCount} commit(s) behind (conflict=${upstream.wouldConflict})."
 
   stage("Gate 3: Final approval (user opens PR manually)"):
     humanGate(
       "Gate 3 — Final PR review",
       s"""$prDraft
-         |Open review findings: ${finalReview.openFindings.size}
          |Review `$prDraftFile` and open the upstream PR manually when ready.""".stripMargin
     )

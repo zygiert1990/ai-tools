@@ -19,6 +19,8 @@
   *     (defaults to `<workDir>/skills/perfo-boost/scripts` or `~/.{copilot,claude,codex}/skills/perfo-boost/scripts`)
   *   - `PERFO_RESULTS_DIR`: results root (defaults to `<workDir>/.perfo-boost/results`)
   *   - `PERFO_TEST_CMD`: shell command for focused unit/integration tests
+  *   - `PERFO_MT_CHECK_CMD`: optional multi-threaded concurrency check command
+  *     (required in `automatic` mode to accept an allocation-only >= 20% reduction)
   *   - `PERFO_MODE`: `semi-automated` (default) or `automatic`
   *   - `PERFO_MAX_STEPS`: maximum optimization steps (default: `5`)
   *   - `PERFO_DOUBLE_BASELINE`: `1` to run `baseline-2` and measure noise
@@ -43,6 +45,7 @@ case class PerfoConfig(
     scriptsDir: String,
     resultsDir: String,
     testCmd: Option[String],
+    mtCheckCmd: Option[String],
     mode: String,
     maxSteps: Int,
     doubleBaseline: Boolean,
@@ -104,6 +107,7 @@ def loadConfig(workDir: os.Path): PerfoConfig =
     resultsDir = sys.env.get("PERFO_RESULTS_DIR").map(_.trim).filter(_.nonEmpty)
       .getOrElse((workDir / ".perfo-boost" / "results").toString),
     testCmd = sys.env.get("PERFO_TEST_CMD").map(_.trim).filter(_.nonEmpty),
+    mtCheckCmd = sys.env.get("PERFO_MT_CHECK_CMD").map(_.trim).filter(_.nonEmpty),
     mode = mode,
     maxSteps = sys.env.get("PERFO_MAX_STEPS").flatMap(_.toIntOption).getOrElse(5),
     doubleBaseline = sys.env.get("PERFO_DOUBLE_BASELINE").contains("1"),
@@ -210,7 +214,7 @@ flow(OrcaArgs(args)):
       display(s"Stopping after step ${currentStep - 1}: ${proposal.stopReason.getOrElse("no remaining hotspots")}")
       keepGoing = false
     else
-      val runName = s"${proposal.slug}-step-$currentStep"
+      val baseRunName = s"${proposal.slug}-step-$currentStep"
 
       val outcome = stage(s"Step $currentStep: ${proposal.title}"):
         val seed =
@@ -233,6 +237,10 @@ flow(OrcaArgs(args)):
 
         // Deterministic verification check wired into Orca's review loop:
         // runs focused tests + full perfo-boost benchmark + compare_runs.py.
+        // Allocates a fresh run directory per review round so fixes can be remeasured.
+        var measureRound = 0
+        var latestRunName = ""
+
         val perfoCheck = new ReviewCheck:
           def name = "perfo-boost-measure"
           def evaluate()(using ctx: FlowContext, ev: InStage, h: Host): ReviewResult =
@@ -256,8 +264,11 @@ flow(OrcaArgs(args)):
             testFailure match
               case Some(finding) => ReviewResult(List(finding))
               case None =>
-                runBenchmarks(cfg, runName, ctx.workDir)
-                compareRuns(cfg, currentAccepted, runName, s"$currentAccepted-vs-$runName", ctx.workDir)
+                measureRound += 1
+                val roundRunName = s"$baseRunName-r$measureRound"
+                runBenchmarks(cfg, roundRunName, ctx.workDir)
+                compareRuns(cfg, currentAccepted, roundRunName, s"$currentAccepted-vs-$roundRunName", ctx.workDir)
+                latestRunName = roundRunName
                 ReviewResult.empty
 
         val reviewOutcome = reviewAndFixLoop(
@@ -268,49 +279,83 @@ flow(OrcaArgs(args)):
           maxFixTurns = 2
         )
 
-        val cmpDir = os.Path(cfg.resultsDir, workDir) / "comparisons" / s"$currentAccepted-vs-$runName"
-        val measurementsMd = readIfExists(cmpDir / "measurements.md")
+        val reviewClean = reviewOutcome.isEmpty
+        val measured = latestRunName.nonEmpty
+        val cmpDir =
+          if measured then os.Path(cfg.resultsDir, workDir) / "comparisons" / s"$currentAccepted-vs-$latestRunName"
+          else os.Path(cfg.resultsDir, workDir)
+        val measurementsMd =
+          if measured then readIfExists(cmpDir / "measurements.md")
+          else "(no benchmark measurement completed)"
+
+        val mtCheckOutput: Option[(Boolean, String)] =
+          if measured && reviewClean then
+            cfg.mtCheckCmd.map { cmd =>
+              val res = os.proc("bash", "-c", cmd).call(cwd = workDir, check = false, mergeErrIntoOut = true)
+              (res.exitCode == 0, res.out.text().takeRight(3000))
+            }
+          else None
 
         val summary =
-          s"""=== Step $currentStep: ${proposal.title} ($runName vs $currentAccepted) ===
-             |Open review findings: ${reviewOutcome.openFindings.size}
+          s"""=== Step $currentStep: ${proposal.title} ($latestRunName vs $currentAccepted) ===
+             |Review clean: $reviewClean (open findings: ${reviewOutcome.openFindings.size}, skipped: ${reviewOutcome.skipped.isDefined})
              |
              |$measurementsMd""".stripMargin
 
-        val accepted =
-          if cfg.mode == "semi-automated" then
-            askApproval(summary)
+        val (accepted, rejectReason) =
+          if !measured then
+            (false, "no benchmark measurement completed (focused tests or check failed)")
+          else if !reviewClean then
+            (false, s"review did not pass cleanly (open=${reviewOutcome.openFindings.size}, skipped=${reviewOutcome.skipped.isDefined})")
+          else if cfg.mode == "semi-automated" then
+            val ok = askApproval(summary)
+            (ok, if ok then "" else "rejected by user at approval gate")
           else
             display(summary)
-            if reviewOutcome.openFindings.nonEmpty then false
-            else
-              val verdict = reviewAgent.cheap.resultAs[AutoVerdict].autonomous.run(
-                s"""Decide whether to accept this optimization step under `perfo-boost` automatic mode:
-                   |- Primary-metric improvement threshold: ${cfg.thresholdPct}% (or >= 20% gc.alloc.rate.norm reduction).
-                   |- No other benchmark group may regress beyond noise, and gc.alloc.rate.norm must not regress.
-                   |
-                   |Baseline noise reference:
-                   |$baselineNoiseNote
-                   |
-                   |Comparison (`$currentAccepted` vs `$runName`):
-                   |$measurementsMd""".stripMargin
-              )
-              display(s"Automatic verdict: accept=${verdict.accept} (${verdict.reason})")
-              verdict.accept
+            val mtClause = mtCheckOutput match
+              case Some((true, out)) =>
+                s"""- Allocation-only exception IS eligible because the supplementary multi-threaded check passed:
+                   |  $out
+                   |  You may accept either >= ${cfg.thresholdPct}% primary-metric improvement OR >= 20% gc.alloc.rate.norm reduction supported by this multi-threaded check.""".stripMargin
+              case Some((false, out)) =>
+                s"""- Supplementary multi-threaded check FAILED:
+                   |  $out
+                   |  Allocation-only acceptance is NOT allowed; reject unless primary-metric improvement >= ${cfg.thresholdPct}% AND multi-threaded regression is ruled out.""".stripMargin
+              case None =>
+                s"- No supplementary multi-threaded check was run (`PERFO_MT_CHECK_CMD` not set): allocation-only acceptance is NOT allowed. Require primary-metric improvement >= ${cfg.thresholdPct}%."
+
+            val verdict = reviewAgent.cheap.resultAs[AutoVerdict].autonomous.run(
+              s"""Decide whether to accept this optimization step under `perfo-boost` automatic mode:
+                 |- Primary-metric improvement threshold: ${cfg.thresholdPct}%.
+                 |$mtClause
+                 |- No other benchmark group may regress beyond noise, and gc.alloc.rate.norm must not regress.
+                 |
+                 |Baseline noise reference:
+                 |$baselineNoiseNote
+                 |
+                 |Comparison (`$currentAccepted` vs `$latestRunName`):
+                 |$measurementsMd""".stripMargin
+            )
+            display(s"Automatic verdict: accept=${verdict.accept} (${verdict.reason})")
+            (verdict.accept, verdict.reason)
 
         if !accepted then
-          fail(
-            s"Optimization step $currentStep (`$runName`) was rejected. " +
-              s"Inspect `${cfg.resultsDir}/$runName` and `$cmpDir`; " +
-              s"reset uncommitted changes if needed, then re-run to try a new proposal."
-          )
-
-        StepOutcome(currentStep, runName, accepted = true, summary = summary)
+          // Revert tracked working tree changes while preserving `.perfo-boost/` results,
+          // then record the rejection cleanly so the next step tries a new proposal.
+          os.proc("git", "checkout", "--", ".").call(cwd = workDir, check = false)
+          val relResults =
+            try os.Path(cfg.resultsDir, workDir).relativeTo(workDir).toString
+            catch case _: IllegalArgumentException => ".perfo-boost"
+          os.proc("git", "clean", "-fd", "-e", ".perfo-boost", "-e", relResults).call(cwd = workDir, check = false)
+          display(s"Rejected step $currentStep (`$latestRunName`): $rejectReason. Working tree restored to `$currentAccepted`.")
+          StepOutcome(currentStep, latestRunName, accepted = false, summary = rejectReason)
+        else
+          StepOutcome(currentStep, latestRunName, accepted = true, summary = summary)
 
       if outcome.accepted then
         lastAcceptedRun = outcome.runName
       else
-        rejectedNotes = rejectedNotes :+ s"${proposal.title}: rejected"
+        rejectedNotes = rejectedNotes :+ s"${proposal.title} (${outcome.runName}): ${outcome.summary}"
 
     step += 1
 
