@@ -264,7 +264,10 @@ flow(OrcaArgs(args)):
             testFailure match
               case Some(finding) => ReviewResult(List(finding))
               case None =>
+                val resultsRoot = os.Path(cfg.resultsDir, ctx.workDir)
                 measureRound += 1
+                while os.exists(resultsRoot / s"$baseRunName-r$measureRound") do
+                  measureRound += 1
                 val roundRunName = s"$baseRunName-r$measureRound"
                 runBenchmarks(cfg, roundRunName, ctx.workDir)
                 compareRuns(cfg, currentAccepted, roundRunName, s"$currentAccepted-vs-$roundRunName", ctx.workDir)
