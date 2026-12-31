@@ -31,6 +31,7 @@
   */
 
 import orca.{*, given}
+import orca.review.OpenReason
 
 case class GateDecision(
     approved: Boolean,
@@ -59,6 +60,11 @@ case class BenchmarkVerdict(
     regressions: List[String],
     roundsUsed: Int,
     codeModified: Boolean
+) derives JsonData
+
+case class FinalReviewResult(
+    outcome: ReviewOutcome,
+    codeChanged: Boolean
 ) derives JsonData
 
 def loadSkillContext(workDir: os.Path): String =
@@ -125,13 +131,35 @@ def ensureExcludedLocalFile(workDir: os.Path, relPath: String)(using FlowContext
     os.write.append(excludeFile, s"\n$relPath\n")
   target
 
-def requireCleanReview(label: String, outcome: ReviewOutcome)(using FlowContext): ReviewOutcome =
+def resolveOriginRepo(workDir: os.Path)(using FlowContext): String =
+  val urlRes = os.proc("git", "remote", "get-url", "origin").call(cwd = workDir, check = false, mergeErrIntoOut = true)
+  if urlRes.exitCode != 0 then
+    fail(s"Could not resolve `origin` remote URL:\n${urlRes.out.text().trim}")
+  val url = urlRes.out.text().trim
+  val ghPattern = """(?:github\.com[:/])([^/\s]+/[^/\s]+?)(?:\.git)?$""".r
+  ghPattern.findFirstMatchIn(url) match
+    case Some(m) => m.group(1)
+    case None =>
+      val viewRes = os.proc("gh", "repo", "view", url, "--json", "nameWithOwner", "--jq", ".nameWithOwner")
+        .call(cwd = workDir, check = false, mergeErrIntoOut = true)
+      if viewRes.exitCode == 0 && viewRes.out.text().trim.nonEmpty then viewRes.out.text().trim
+      else fail(s"Could not determine GitHub `owner/repo` for `origin` ($url):\n${viewRes.out.text().trim}")
+
+def requireCleanReview(label: String, outcome: ReviewOutcome)(using FlowContext, Host): ReviewOutcome =
   outcome.skipped.foreach { reason =>
     fail(s"$label was skipped (${reason.describe}); refusing to commit or push unreviewed changes.")
   }
-  if outcome.openFindings.nonEmpty then
-    val titles = outcome.openFindings.map(f => s"- ${f.titleLine}: ${f.reasonLine}").mkString("\n")
-    fail(s"$label left ${outcome.openFindings.size} unresolved finding(s); refusing to commit or push:\n$titles")
+  val (followUps, blocking) = outcome.openFindings.partition { f =>
+    f.reason match
+      case OpenReason.OutOfScope(_) => true
+      case _                        => false
+  }
+  if followUps.nonEmpty then
+    val items = followUps.map(f => s"- ${f.titleLine}: ${f.reasonLine}").mkString("\n")
+    display(s"[$label] Deferred out-of-scope follow-up(s) (non-blocking):\n$items")
+  if blocking.nonEmpty then
+    val titles = blocking.map(f => s"- ${f.titleLine}: ${f.reasonLine}").mkString("\n")
+    fail(s"$label left ${blocking.size} blocking finding(s); refusing to commit or push:\n$titles")
   outcome
 
 def pushAndVerifyCi(workDir: os.Path, label: String)(using FlowContext, Host, WorkspaceWrite): Unit =
@@ -139,38 +167,40 @@ def pushAndVerifyCi(workDir: os.Path, label: String)(using FlowContext, Host, Wo
   if sys.env.get("FFM_SKIP_CI_CHECK").contains("1") then
     display(s"[$label] FFM_SKIP_CI_CHECK=1 — skipping GitHub Actions CI verification.")
   else
+    val originRepo = resolveOriginRepo(workDir)
     val sha = gitHeadSha(workDir)
-    display(s"[$label] Waiting for GitHub Actions CI runs on commit $sha...")
-    // Poll briefly for workflows triggered by the push to register on GitHub.
+    display(s"[$label] Waiting for GitHub Actions CI runs on $originRepo @ $sha...")
+    // Poll briefly for workflows triggered by the push to register on the fork.
     var runIds: List[String] = Nil
     var attempt = 0
     while runIds.isEmpty && attempt < 12 do
       val listRes = os.proc(
         "gh", "run", "list",
+        "--repo", originRepo,
         "--commit", sha,
         "--json", "databaseId",
         "--jq", ".[].databaseId"
       ).call(cwd = workDir, check = false, mergeErrIntoOut = true)
       if listRes.exitCode != 0 then
-        fail(s"[$label] Failed to query GitHub Actions CI via `gh run list --commit $sha`:\n${listRes.out.text().trim}")
+        fail(s"[$label] Failed to query GitHub Actions CI via `gh run list --repo $originRepo --commit $sha`:\n${listRes.out.text().trim}")
       runIds = listRes.out.lines().map(_.trim).filter(_.nonEmpty).toList
       if runIds.isEmpty then
         attempt += 1
         Thread.sleep(5000L)
 
     if runIds.isEmpty then
-      fail(s"[$label] No GitHub Actions CI runs registered for commit $sha within 60s. Verify workflows are enabled on the fork (or set FFM_SKIP_CI_CHECK=1 for offline testing).")
+      fail(s"[$label] No GitHub Actions CI runs registered on $originRepo for commit $sha within 60s. Verify workflows are enabled on the fork (or set FFM_SKIP_CI_CHECK=1 for offline testing).")
 
     for id <- runIds do
-      display(s"[$label] Watching CI run $id for $sha...")
-      val watchRes = os.proc("gh", "run", "watch", id, "--exit-status").call(
+      display(s"[$label] Watching CI run $id on $originRepo ($sha)...")
+      val watchRes = os.proc("gh", "run", "watch", "--repo", originRepo, id, "--exit-status").call(
         cwd = workDir,
         check = false,
         stdout = os.Inherit,
         stderr = os.Inherit
       )
       if watchRes.exitCode != 0 then
-        fail(s"[$label] GitHub Actions CI run $id failed for commit $sha. Inspect with `gh run view $id --log-failed`.")
+        fail(s"[$label] GitHub Actions CI run $id failed on $originRepo ($sha). Inspect with `gh run view --repo $originRepo $id --log-failed`.")
 
 def humanGate(gateName: String, summary: String)(using FlowContext, Host): GateDecision =
   display(s"\n==================== $gateName ====================\n$summary\n===================================================")
@@ -369,10 +399,10 @@ flow(OrcaArgs(args)):
     verdict
 
   // 7. Final whole-run review + re-verify benchmarks if review modified code + push & CI + local PR draft + Gate 3
-  val shaBeforeFinalReview = gitHeadSha(workDir)
   val finalReview = stage("7. Final whole-run review"):
+    val shaBefore = gitHeadSha(workDir)
     val finalFixer = codingAgent.session("final-fixer", seed = sharedSeed)
-    requireCleanReview(
+    val outcome = requireCleanReview(
       "7. Final whole-run review",
       reviewAndFixLoop(
         coderSession = finalFixer,
@@ -383,8 +413,14 @@ flow(OrcaArgs(args)):
         priorReviews = testsReview :: ciReview :: taskReviews
       )
     )
+    // Check non-.orca code changes inside the stage so the boolean is cached and replay-safe on resume.
+    val dirtyNonOrca = os.proc("git", "status", "--porcelain", "--", ".", ":(exclude).orca")
+      .call(cwd = workDir).out.text().trim.nonEmpty
+    val committedNonOrca = os.proc("git", "diff", "--quiet", shaBefore, "HEAD", "--", ".", ":(exclude).orca")
+      .call(cwd = workDir, check = false).exitCode != 0
+    FinalReviewResult(outcome, codeChanged = dirtyNonOrca || committedNonOrca)
 
-  if gitHeadSha(workDir) != shaBeforeFinalReview then
+  if finalReview.codeChanged then
     stage("7a. Re-verify benchmarks after final-review fixes"):
       val recheck = codingAgent.resultAs[BenchmarkVerdict].autonomous.run(
         s"""$sharedSeed

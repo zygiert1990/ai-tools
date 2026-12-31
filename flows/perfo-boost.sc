@@ -38,6 +38,7 @@
   */
 
 import orca.{*, given}
+import orca.review.OpenReason
 
 case class PerfoConfig(
     jmhRunner: String,
@@ -114,6 +115,24 @@ def loadConfig(workDir: os.Path): PerfoConfig =
     thresholdPct = sys.env.get("PERFO_THRESHOLD_PCT").flatMap(_.toDoubleOption).getOrElse(5.0)
   )
 
+def sanitizeSlug(raw: String): String =
+  val cleaned = raw.trim.toLowerCase.replaceAll("[^A-Za-z0-9._-]+", "-").replaceAll("^-+|-+$", "")
+  if cleaned.isEmpty then "opt" else cleaned.take(48)
+
+def ensureExcludedDir(workDir: os.Path, dir: os.Path): Unit =
+  if dir.startsWith(workDir) then
+    val rel = dir.relativeTo(workDir).toString.stripSuffix("/") + "/"
+    val excludeFile = os.Path(
+      os.proc("git", "rev-parse", "--git-path", "info/exclude").call(cwd = workDir).out.text().trim,
+      workDir
+    )
+    val existing = if os.exists(excludeFile) then os.read.lines(excludeFile).map(_.trim) else Seq.empty
+    val topEntry = rel.split("/").headOption.map(_ + "/").getOrElse(rel)
+    val toAdd = List(rel, topEntry).distinct.filterNot(existing.contains)
+    if toAdd.nonEmpty then
+      os.makeDir.all(excludeFile / os.up)
+      os.write.append(excludeFile, "\n" + toAdd.mkString("\n") + "\n")
+
 def runBenchmarks(cfg: PerfoConfig, runName: String, workDir: os.Path): Unit =
   val script = s"${cfg.scriptsDir}/run-all.sh"
   val cmd = List(script, runName, cfg.jmhRunner) ++ cfg.groups
@@ -123,6 +142,18 @@ def runBenchmarks(cfg: PerfoConfig, runName: String, workDir: os.Path): Unit =
     stdout = os.Inherit,
     stderr = os.Inherit
   )
+
+def runBenchmarksChecked(cfg: PerfoConfig, runName: String, workDir: os.Path): Either[String, Unit] =
+  val script = s"${cfg.scriptsDir}/run-all.sh"
+  val cmd = List(script, runName, cfg.jmhRunner) ++ cfg.groups
+  val res = os.proc(cmd).call(
+    cwd = workDir,
+    env = Map("PERFO_RESULTS_DIR" -> cfg.resultsDir),
+    check = false,
+    mergeErrIntoOut = true
+  )
+  if res.exitCode == 0 then Right(())
+  else Left(s"`run-all.sh $runName` exited with ${res.exitCode}:\n${res.out.text().takeRight(3000)}")
 
 def compareRuns(cfg: PerfoConfig, beforeRun: String, afterRun: String, outName: String, workDir: os.Path): os.Path =
   val beforeDir = os.Path(cfg.resultsDir, workDir) / beforeRun
@@ -134,6 +165,18 @@ def compareRuns(cfg: PerfoConfig, beforeRun: String, afterRun: String, outName: 
     stderr = os.Inherit
   )
   outDir
+
+def compareRunsChecked(cfg: PerfoConfig, beforeRun: String, afterRun: String, outName: String, workDir: os.Path): Either[String, os.Path] =
+  val beforeDir = os.Path(cfg.resultsDir, workDir) / beforeRun
+  val afterDir = os.Path(cfg.resultsDir, workDir) / afterRun
+  val outDir = os.Path(cfg.resultsDir, workDir) / "comparisons" / outName
+  val res = os.proc("python3", s"${cfg.scriptsDir}/compare_runs.py", beforeDir.toString, afterDir.toString, outDir.toString).call(
+    cwd = workDir,
+    check = false,
+    mergeErrIntoOut = true
+  )
+  if res.exitCode == 0 then Right(outDir)
+  else Left(s"`compare_runs.py $beforeRun $afterRun` exited with ${res.exitCode}:\n${res.out.text().takeRight(3000)}")
 
 def collectProfileSummaries(cfg: PerfoConfig, runName: String, workDir: os.Path): String =
   val runDir = os.Path(cfg.resultsDir, workDir) / runName
@@ -158,6 +201,8 @@ def askApproval(promptText: String)(using FlowContext, Host): Boolean =
 flow(OrcaArgs(args)):
   val workDir = summon[FlowContext].workDir
   val cfg = loadConfig(workDir)
+  // Exclude benchmark results directory from git before any stage runs so JFRs/flamegraphs are never committed or sent to reviewers.
+  ensureExcludedDir(workDir, os.Path(cfg.resultsDir, workDir))
 
   // Stage 0: Deterministic baseline (no LLM tokens spent running JMH).
   val baselineNoiseNote = stage("Baseline measurement"):
@@ -214,7 +259,7 @@ flow(OrcaArgs(args)):
       display(s"Stopping after step ${currentStep - 1}: ${proposal.stopReason.getOrElse("no remaining hotspots")}")
       keepGoing = false
     else
-      val baseRunName = s"${proposal.slug}-step-$currentStep"
+      val baseRunName = s"${sanitizeSlug(proposal.slug)}-step-$currentStep"
 
       val outcome = stage(s"Step $currentStep: ${proposal.title}"):
         val seed =
@@ -269,10 +314,28 @@ flow(OrcaArgs(args)):
                 while os.exists(resultsRoot / s"$baseRunName-r$measureRound") do
                   measureRound += 1
                 val roundRunName = s"$baseRunName-r$measureRound"
-                runBenchmarks(cfg, roundRunName, ctx.workDir)
-                compareRuns(cfg, currentAccepted, roundRunName, s"$currentAccepted-vs-$roundRunName", ctx.workDir)
-                latestRunName = roundRunName
-                ReviewResult.empty
+                runBenchmarksChecked(cfg, roundRunName, ctx.workDir) match
+                  case Left(err) =>
+                    ReviewResult(List(ReviewFinding(
+                      Title("Benchmark run failed"),
+                      err,
+                      location = None,
+                      suggestion = Some("Fix the benchmark/verification failure or revert the broken change."),
+                      reopens = None
+                    )))
+                  case Right(()) =>
+                    compareRunsChecked(cfg, currentAccepted, roundRunName, s"$currentAccepted-vs-$roundRunName", ctx.workDir) match
+                      case Left(err) =>
+                        ReviewResult(List(ReviewFinding(
+                          Title("Benchmark comparison failed"),
+                          err,
+                          location = None,
+                          suggestion = Some("Fix benchmark output/profile mismatch before continuing."),
+                          reopens = None
+                        )))
+                      case Right(_) =>
+                        latestRunName = roundRunName
+                        ReviewResult.empty
 
         val reviewOutcome = reviewAndFixLoop(
           coderSession = session,
@@ -282,7 +345,12 @@ flow(OrcaArgs(args)):
           maxFixTurns = 2
         )
 
-        val reviewClean = reviewOutcome.isEmpty
+        val (followUps, blockingFindings) = reviewOutcome.openFindings.partition { f =>
+          f.reason match
+            case OpenReason.OutOfScope(_) => true
+            case _                        => false
+        }
+        val reviewClean = reviewOutcome.skipped.isEmpty && blockingFindings.isEmpty
         val measured = latestRunName.nonEmpty
         val cmpDir =
           if measured then os.Path(cfg.resultsDir, workDir) / "comparisons" / s"$currentAccepted-vs-$latestRunName"
@@ -299,17 +367,26 @@ flow(OrcaArgs(args)):
             }
           else None
 
+        val followUpsSection =
+          if followUps.isEmpty then ""
+          else "\nDeferred follow-ups (non-blocking):\n" + followUps.map(f => s"- ${f.titleLine}: ${f.reasonLine}").mkString("\n") + "\n"
+
+        val mtCheckSection = mtCheckOutput match
+          case Some((passed, out)) =>
+            s"\nMulti-threaded check (`PERFO_MT_CHECK_CMD`): ${if passed then "PASSED" else "FAILED"}\n$out\n"
+          case None => ""
+
         val summary =
           s"""=== Step $currentStep: ${proposal.title} ($latestRunName vs $currentAccepted) ===
-             |Review clean: $reviewClean (open findings: ${reviewOutcome.openFindings.size}, skipped: ${reviewOutcome.skipped.isDefined})
-             |
+             |Review clean: $reviewClean (blocking findings: ${blockingFindings.size}, follow-ups: ${followUps.size}, skipped: ${reviewOutcome.skipped.isDefined})
+             |$followUpsSection$mtCheckSection
              |$measurementsMd""".stripMargin
 
         val (accepted, rejectReason) =
           if !measured then
             (false, "no benchmark measurement completed (focused tests or check failed)")
           else if !reviewClean then
-            (false, s"review did not pass cleanly (open=${reviewOutcome.openFindings.size}, skipped=${reviewOutcome.skipped.isDefined})")
+            (false, s"review did not pass cleanly (blocking=${blockingFindings.size}, skipped=${reviewOutcome.skipped.isDefined})")
           else if cfg.mode == "semi-automated" then
             val ok = askApproval(summary)
             (ok, if ok then "" else "rejected by user at approval gate")
